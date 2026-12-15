@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { type BigIntStats } from "node:fs";
 import { dirname, join } from "node:path";
 import { getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -8,13 +8,73 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
  * 全局文件只存新会话的默认内容；会话副本在会话开始时创建，此后只读写副本。
  */
 type SessionAddon = { enabled: boolean; text: string };
+type JsonObject = Record<string, unknown>;
 
-function readJson(path: string): Record<string, unknown> | null {
+interface FileVersionEntry {
+  version: string;
+  value: JsonObject | null;
+}
+
+/** 文件版本缓存上限（按最近使用淘汰），避免长期进程随会话数累积内容。 */
+export const ADDON_CACHE_MAX_ENTRIES = 64;
+const jsonCache = new Map<string, FileVersionEntry>();
+
+function versionOf(stats: BigIntStats): string {
+  // 版本含 ctimeNs：同长度改写即使还原 mtime、权限变化等元数据变化也会使缓存失效。
+  return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+}
+
+function remember(path: string, entry: FileVersionEntry): void {
+  // 命中时移到末尾刷新 LRU；超限淘汰最久未使用的条目。
+  jsonCache.delete(path);
+  jsonCache.set(path, entry);
+  while (jsonCache.size > ADDON_CACHE_MAX_ENTRIES) {
+    const oldest = jsonCache.keys().next().value;
+    if (oldest === undefined) break;
+    jsonCache.delete(oldest);
+  }
+}
+
+function parseJson(content: string): JsonObject | null {
   try {
-    if (!existsSync(path)) return null;
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+    const parsed: unknown = JSON.parse(content);
+    return parsed && typeof parsed === "object" ? parsed as JsonObject : null;
   } catch {
+    return null;
+  }
+}
+
+/**
+ * 带文件版本缓存的读取：版本未变时只 stat 不读盘。
+ * 读取前后版本不一致（并发替换/原地改写）会重试，不把错位内容写进缓存；
+ * 删除或读取异常时统一清掉旧条目并返回 null，保持原语义。
+ */
+function readJson(path: string): JsonObject | null {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const before = fs.statSync(path, { bigint: true });
+      const cached = jsonCache.get(path);
+      if (cached && cached.version === versionOf(before)) {
+        remember(path, cached);
+        return cached.value;
+      }
+      const content = fs.readFileSync(path, "utf8");
+      const after = fs.statSync(path, { bigint: true });
+      if (versionOf(before) !== versionOf(after)) continue;
+      const value = parseJson(content);
+      remember(path, { version: versionOf(after), value });
+      return value;
+    } catch {
+      // 任意一次 stat/读取失败或文件消失：清掉旧版本，按原语义返回 null。
+      jsonCache.delete(path);
+      return null;
+    }
+  }
+  // 连续落在并发改动中：这次不缓存，避免把错位内容留给下一次。
+  try {
+    return parseJson(fs.readFileSync(path, "utf8"));
+  } catch {
+    jsonCache.delete(path);
     return null;
   }
 }
@@ -30,13 +90,13 @@ function acquireLockDirSync(lockDir: string, staleMs = 30_000, maxWaitMs = 2_000
   const sleep = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   while (Date.now() < deadline) {
     try {
-      mkdirSync(lockDir, { mode: 0o700 });
+      fs.mkdirSync(lockDir, { mode: 0o700 });
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
       try {
-        if (Date.now() - statSync(lockDir).mtimeMs > staleMs) {
-          rmdirSync(lockDir);
+        if (Date.now() - fs.statSync(lockDir).mtimeMs > staleMs) {
+          fs.rmdirSync(lockDir);
           continue;
         }
       } catch (staleError) {
@@ -59,13 +119,14 @@ export function ensureSessionAddon(agentDir: string, sessionId: string): Session
 
   const defaultText = readJson(join(agentDir, "pi-web-system-prompt-addon.json"))?.text;
   const created = { enabled: false, text: typeof defaultText === "string" ? defaultText : "" };
-  mkdirSync(dirname(path), { recursive: true });
+  fs.mkdirSync(dirname(path), { recursive: true });
   const payload = JSON.stringify({ version: 1, ...created, fromDefault: true }, null, 2);
   const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temp, payload, { mode: 0o600 });
+  fs.writeFileSync(temp, payload, { mode: 0o600 });
   try {
     // 排他原子发布：目标已存在时不覆盖并发写入的编辑，改为重读现有快照。
-    linkSync(temp, path);
+    fs.linkSync(temp, path);
+    jsonCache.delete(path);
     return created;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -90,7 +151,7 @@ export function ensureSessionAddon(agentDir: string, sessionId: string): Session
         // 仅在目标路径明确返回 ENOENT 时才发布默认快照；文件已存在或读取出错时保留原文件。
         let missing = false;
         try {
-          statSync(path);
+          fs.statSync(path);
         } catch (statError) {
           if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
             missing = true;
@@ -103,11 +164,12 @@ export function ensureSessionAddon(agentDir: string, sessionId: string): Session
           }
           return created;
         }
-        renameSync(temp, path);
+        fs.renameSync(temp, path);
+        jsonCache.delete(path);
         return created;
       } finally {
         try {
-          rmdirSync(lockDir);
+          fs.rmdirSync(lockDir);
         } catch {
           // ignore lock cleanup failure
         }
@@ -116,7 +178,7 @@ export function ensureSessionAddon(agentDir: string, sessionId: string): Session
     throw error;
   } finally {
     try {
-      unlinkSync(temp);
+      fs.unlinkSync(temp);
     } catch {
       // ignore temp cleanup failure
     }
