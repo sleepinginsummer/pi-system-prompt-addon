@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -25,6 +25,33 @@ export function sessionAddonPath(agentDir: string, sessionId: string): string {
   return join(agentDir, "pi-web-system-prompt-addon-sessions", `${sessionId}.json`);
 }
 
+function acquireLockDirSync(lockDir: string, staleMs = 30_000, maxWaitMs = 2_000): boolean {
+  const deadline = Date.now() + maxWaitMs;
+  const sleep = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  while (Date.now() < deadline) {
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      try {
+        if (Date.now() - statSync(lockDir).mtimeMs > staleMs) {
+          rmdirSync(lockDir);
+          continue;
+        }
+      } catch (staleError) {
+        const staleCode = (staleError as NodeJS.ErrnoException).code;
+        // ENOENT 表示锁刚被释放，可立即重试；ENOTEMPTY/EACCES 等不可重试错误直接退出，避免卡死宿主进程。
+        if (staleCode !== "ENOENT") return false;
+        continue;
+      }
+      if (Date.now() >= deadline) return false;
+      sleep();
+    }
+  }
+  return false;
+}
+
 export function ensureSessionAddon(agentDir: string, sessionId: string): SessionAddon {
   const path = sessionAddonPath(agentDir, sessionId);
   const stored = readJson(path);
@@ -33,10 +60,67 @@ export function ensureSessionAddon(agentDir: string, sessionId: string): Session
   const defaultText = readJson(join(agentDir, "pi-web-system-prompt-addon.json"))?.text;
   const created = { enabled: false, text: typeof defaultText === "string" ? defaultText : "" };
   mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify({ version: 1, ...created }, null, 2), { mode: 0o600 });
-  renameSync(temp, path);
-  return created;
+  const payload = JSON.stringify({ version: 1, ...created, fromDefault: true }, null, 2);
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(temp, payload, { mode: 0o600 });
+  try {
+    // 排他原子发布：目标已存在时不覆盖并发写入的编辑，改为重读现有快照。
+    linkSync(temp, path);
+    return created;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") {
+      const raced = readJson(path);
+      if (raced && typeof raced.text === "string") {
+        return { enabled: raced.enabled === true, text: raced.text };
+      }
+      return created;
+    }
+    if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP") {
+      // 硬链不可用时与 pi-web 共用 ${path}.lock，持锁重读后通过临时文件 rename 原子发布，避免暴露残缺 JSON。
+      const lockDir = `${path}.lock`;
+      if (!acquireLockDirSync(lockDir)) {
+        const raced = readJson(path);
+        if (raced && typeof raced.text === "string") {
+          return { enabled: raced.enabled === true, text: raced.text };
+        }
+        return created;
+      }
+      try {
+        // 仅在目标路径明确返回 ENOENT 时才发布默认快照；文件已存在或读取出错时保留原文件。
+        let missing = false;
+        try {
+          statSync(path);
+        } catch (statError) {
+          if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
+            missing = true;
+          }
+        }
+        if (!missing) {
+          const raced = readJson(path);
+          if (raced && typeof raced.text === "string") {
+            return { enabled: raced.enabled === true, text: raced.text };
+          }
+          return created;
+        }
+        renameSync(temp, path);
+        return created;
+      } finally {
+        try {
+          rmdirSync(lockDir);
+        } catch {
+          // ignore lock cleanup failure
+        }
+      }
+    }
+    throw error;
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
 }
 
 export function appendAddon(systemPrompt: string, addon: SessionAddon): string | undefined {
